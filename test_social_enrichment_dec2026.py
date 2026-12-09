@@ -353,3 +353,17 @@ class ThreadsCrawlerUA(Base):
     def test_login_shell_both_ways_is_unknown(self):
         with mock.patch.object(mf, "_fetch", return_value=(200, "<title>Threads &#x2022; Log in</title>")):
             self.assertIsNone(mf._probe_threads("someone")[0])
+
+
+class ThreadsColumnOnEveryExport(unittest.TestCase):
+    """Dec 2026 (Ops): threads_page is exported for TV, Talent and Video Games
+    too, as the bare handle ('dunemovie'), never a URL."""
+    def test_columns_and_rows(self):
+        import app as A
+        for cols in (A.COLUMNS, A.TV_COLUMNS, A.TALENT_COLUMNS, A.GAME_COLUMNS):
+            self.assertIn("threads_page", cols)
+        meta = {"threads_page": "dunemovie", "instagram_user": "dunemovie"}
+        for kw in ({"talent": True}, {"game": True}, {}):
+            row = A.make_row("Dune", False, "", dict(meta), **kw)
+            self.assertEqual(row["threads_page"], "dunemovie")
+        self.assertEqual(mf._threads_value("https://www.threads.com/@DuneMovie"), "dunemovie")
