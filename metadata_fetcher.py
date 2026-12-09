@@ -562,9 +562,10 @@ _FB_BAD_PATH_RE = re.compile(
 SOCIAL_STRICT = os.getenv("SOCIAL_STRICT", "0").strip().lower() in ("1", "true", "yes")
 
 _VERIFY_FIELDS = (("twitter", "twitter_handle"), ("instagram", "instagram_user"),
-                  ("facebook", "facebook_page"), ("tiktok", "tiktok_user"))
+                  ("facebook", "facebook_page"), ("tiktok", "tiktok_user"),
+                  ("threads", "threads_page"))
 _PLAT_LABEL = {"twitter": "X/Twitter", "instagram": "Instagram",
-               "facebook": "Facebook", "tiktok": "TikTok"}
+               "facebook": "Facebook", "tiktok": "TikTok", "threads": "Threads"}
 
 
 def verify_socials(meta, title=None, reject_foreign=False, notes=None, kind=None):
@@ -1324,6 +1325,14 @@ def _tmdb_details_meta(details, kind):
         meta["instagram_user"] = ext["instagram_id"]
     if ext.get("twitter_id"):
         meta["twitter_handle"] = ext["twitter_id"]
+    # Dec 2026: TMDB also curates TikTok and YouTube ids -- they were ignored.
+    # TikTok is gap-filled like the other handles (verify_socials still
+    # probes it); the YouTube id is held privately and only joins the row's
+    # own-channel list once its channel page is confirmed live.
+    if ext.get("tiktok_id"):
+        meta["tiktok_user"] = str(ext["tiktok_id"]).lstrip("@")
+    if ext.get("youtube_id"):
+        meta["_tmdb_youtube"] = str(ext["youtube_id"])
     return meta, ext.get("wikidata_id")
 
 
@@ -1726,6 +1735,8 @@ def wikidata_meta(title, qid=None, is_movie=True, tt=None, verify=True, year=Non
         meta["pinterest_user_username"] = raw["pinterest"]
     if "facebook" in raw:
         meta["facebook_page"] = "http://www.facebook.com/" + raw["facebook"]
+    if "threads" in raw:
+        meta["threads_page"] = _threads_value(raw["threads"])
     for p in ("P577", "P580"):
         got = False
         for v in _claim_values(claims, p, prefer_us=True):
@@ -2027,6 +2038,7 @@ def fetch_person(name, qid=None, profession=""):
     had_candidates = False    # any SAME-NAME human found at all
     n_named = 0               # how many same-name humans were seen
     label_map = {}
+    entity = None
     try:
         # An explicit qid wins outright (handle-first resolution). If that fetch
         # fails we must NOT fall back to a name search -- adopting whoever
@@ -2193,6 +2205,8 @@ def fetch_person(name, qid=None, profession=""):
                 meta["facebook_page"] = "https://www.facebook.com/" + raw["facebook"]
             if "tiktok" in raw:
                 meta["tiktok_user"] = str(raw["tiktok"]).lstrip("@")
+            if "threads" in raw:
+                meta["threads_page"] = _threads_value(raw["threads"])
             yt = None
             if raw.get("youtube_handle"):
                 yt = "https://www.youtube.com/@" + raw["youtube_handle"].lstrip("@")
@@ -2274,8 +2288,62 @@ def fetch_person(name, qid=None, profession=""):
         meta["hint_matched"] = bool(hint_matched)
         if not meta.get("occupations") and not meta.get("hint_rejected"):
             meta["occupations"] = [hint_raw]
+    if SOCIAL_ENRICH_V4 and not ambiguous:
+        try:
+            _enrich_person(meta, entity, clean or name)
+        except Exception as e:  # noqa: BLE001
+            log.warning("talent social enrichment failed for %r: %s", name, e)
     verify_socials(meta)
+    _person_notes(meta)
     _CACHE[key] = dict(meta)
+    return meta
+
+
+def _person_notes(meta):
+    """Talent rows carry review text in review_reason; append any enrichment
+    notes there (without clearing an existing reason)."""
+    notes = [n for n in (meta.pop("_notes_tmp", None) or []) if n]
+    _drop_private(meta)
+    if not notes:
+        return
+    have = list(meta.get("_year_notes") or [])
+    meta["_year_notes"] = have + [n for n in notes if n not in have]
+
+
+def _enrich_person(meta, entity, name):
+    """Talent gap-fill (Dec 2026): Wikidata item by the verified nm id when the
+    name search found none, TMDB's person record, the official website, the
+    same handle confirmed on missing platforms, and Threads."""
+    notes = meta.setdefault("_notes_tmp", [])
+    m = re.search(r"nm\d+", str(meta.get("imdb_id") or ""))
+    nm = m.group(0) if m else None
+    if entity is None and nm and not meta.get("hint_rejected"):
+        qid = wikidata_qid_by_external_id("P345", nm)
+        ent = _entity(qid) if qid else None
+        if ent and "Q5" in set(_claim_values(ent.get("claims", {}) or {}, "P31")):
+            lbl = (ent.get("labels", {}).get("en", {}) or {}).get("value", "")
+            if _norm(lbl) == _norm(name) or any(
+                    _norm(a.get("value")) == _norm(name)
+                    for a in ent.get("aliases", {}).get("en", [])):
+                entity = ent
+                es = entity_socials(ent)
+                if es.get("_youtube") and not meta.get("youtube_channel_username"):
+                    meta["youtube_channel_username"] = es["_youtube"]
+                _fill(meta, {k: v for k, v in es.items() if not k.startswith("_")})
+    if nm:
+        tp = tmdb_person_socials(nm)
+        yt = tp.pop("_youtube", None)
+        tp.pop("_wikidata_id", None)
+        src = meta.setdefault("_social_src", {})
+        for field, plat in (("instagram_user", "instagram"), ("twitter_handle", "twitter"),
+                            ("facebook_page", "facebook"), ("tiktok_user", "tiktok")):
+            if tp.get(field) and not meta.get(field):
+                meta[field] = tp[field]
+                src[plat] = "tmdb"
+        if yt:
+            meta["_tmdb_youtube"] = yt
+    _discover_extras(meta, name, notes, kind="talent", entity=entity,
+                     yt_key="youtube_channel_username", scheme="https")
     return meta
 
 
@@ -2747,6 +2815,7 @@ def fetch_game(name, qid=None, year_hint=""):
         return dict(_CACHE[key])
     meta = {}
     notes = []
+    entity = None
     try:
         entity = _entity(qid) if qid else None
         if entity is None:
@@ -2822,6 +2891,8 @@ def fetch_game(name, qid=None, year_hint=""):
                 meta["facebook_page"] = "https://www.facebook.com/" + raw["facebook"]
             if "tiktok" in raw:
                 meta["tiktok_user"] = str(raw["tiktok"]).lstrip("@")
+            if "threads" in raw:
+                meta["threads_page"] = _threads_value(raw["threads"])
             # the game's OWN YouTube channel; the app pairs it with the title
             # variants when building youtube_channel_username, and falls back to
             # the publisher's channel only when there is none
@@ -2890,9 +2961,28 @@ def fetch_game(name, qid=None, year_hint=""):
                              "verify it is the right version of the game."
                       % (item["id"], item.get("y"), want_year))
 
+    # Dec 2026: no Wikidata item by name -> the item that carries the game's
+    # IMDb tt (exact id), then the official website / cross-platform / Threads
+    if SOCIAL_ENRICH_V4 and clean:
+        try:
+            if entity is None and meta.get("imdb_id"):
+                m = re.search(r"tt\d+", str(meta["imdb_id"]))
+                qid2 = wikidata_qid_by_external_id("P345", m.group(0)) if m else None
+                ent2 = _entity(qid2) if qid2 else None
+                if ent2 and _ent_is_gamey(ent2) and _game_name_match(ent2, clean):
+                    entity = ent2
+                    es = entity_socials(ent2)
+                    if es.get("_youtube") and not meta.get("youtube_own_channel"):
+                        meta["youtube_own_channel"] = es["_youtube"]
+                    _fill(meta, {k: v for k, v in es.items() if not k.startswith("_")})
+            _discover_extras(meta, clean, notes, kind="game", year=want_year,
+                             entity=entity, yt_key="youtube_own_channel", scheme="https")
+        except Exception as e:  # noqa: BLE001
+            log.warning("game social enrichment failed for %r: %s", name, e)
     # the title is what tells a wrong-owner handle from the game's own, so pass
     # it -- the film/TV path has always done this, the game path never did
-    verify_socials(meta, clean, reject_foreign=True, kind="game")
+    verify_socials(meta, clean, reject_foreign=True, notes=notes, kind="game")
+    _drop_private(meta)
     _carry_year_notes(meta, notes)
     _CACHE[key] = dict(meta)
     return meta
@@ -2977,6 +3067,8 @@ def fetch_brand(name, qid=None):
                 meta["tiktok_user"] = str(raw["tiktok"]).lstrip("@")
             if "pinterest" in raw:
                 meta["pinterest_user_username"] = str(raw["pinterest"]).strip("/")
+            if "threads" in raw:
+                meta["threads_page"] = _threads_value(raw["threads"])
             if "linkedin_co" in raw:
                 meta["linkedin_page"] = ("http://www.linkedin.com/company/"
                                          + str(raw["linkedin_co"]).strip("/"))
@@ -3671,6 +3763,10 @@ def _probe_handle(plat, handle):
             return None, ""
         if plat == "facebook":
             return _probe_facebook(h)
+        if plat == "threads":
+            return _probe_threads(h)
+        if plat == "youtube":
+            return _probe_youtube(h)
     except Exception as e:  # noqa: BLE001
         log.info("probe %s %s failed: %s", plat, h, e)
     return None, ""
@@ -3683,6 +3779,19 @@ def _name_fits(display_name, title):
 
 
 def _discover_socials(meta, title, year, notes, network=""):
+    """Studio-material discovery (below), then the Dec 2026 extras: the title's
+    Threads account and any own YouTube channel the studio lists."""
+    meta = _discover_socials_core(meta, title, year, notes, network=network)
+    if SOCIAL_ENRICH_V4:
+        try:
+            _discover_extras(meta, title, notes, kind="title", year=year,
+                             yt_key="youtube_own_channel", scheme="http")
+        except Exception as e:  # noqa: BLE001
+            log.warning("extra social discovery failed for %r: %s", title, e)
+    return meta
+
+
+def _discover_socials_core(meta, title, year, notes, network=""):
     """Fill / correct the title's social handles from the studio's OWN
     material, then probe the same handle on any platform still missing."""
     if not (SP and SOCIAL_DISCOVERY and title):
@@ -3692,10 +3801,17 @@ def _discover_socials(meta, title, year, notes, network=""):
         exclude.append(network)
     found, hashtags = {}, []
 
+    extra = meta.setdefault("_social_extra", {})
+
     def take(links, source):
         for plat, h in SP.pick_title_handles(links, title, year, exclude=exclude).items():
             if plat in _SOCIAL_FIELD:
                 found.setdefault(plat, (h, source))
+            elif plat in ("threads", "youtube"):
+                # Dec 2026: these were extracted and then thrown away
+                extra.setdefault(plat, [])
+                if (h, source) not in extra[plat]:
+                    extra[plat].append((h, source))
 
     # 1) IMDb 'Official sites'
     take(meta.get("_imdb_socials") or {}, "IMDb official sites")
@@ -3776,8 +3892,345 @@ def _discover_socials(meta, title, year, notes, network=""):
     return meta
 
 
+# ============== SOCIAL ENRICHMENT v4 (Dec 2026) ==============================
+# Gaps closed, all with free / keyless sources:
+#   * threads_page was never filled on ANY category. Sources now: Wikidata
+#     P11892, Threads links on IMDb official sites / trailer descriptions /
+#     official websites, and the Instagram username -- a Threads profile is
+#     created FROM an Instagram account and always carries the same username,
+#     so the Instagram handle is probed on Threads and kept only when the
+#     profile is confirmed to exist.
+#   * TMDB's tiktok_id / youtube_id were ignored (movies, TV and people).
+#   * Talent socials came from Wikidata alone: now also TMDB's person record
+#     (keyed by the verified nm id), the person's official website, and the
+#     same handle confirmed on the platforms still missing.
+#   * Video Game socials came from Wikidata alone: now also the game's official
+#     website and the same cross-platform confirmation.
+#   * The Wikidata item is found by its exact IMDb id (haswbstatement P345)
+#     before any title text search -- for movies, TV, talent and games.
+# Everything here is GAP-FILL: it never replaces a value an earlier source
+# supplied, and a handle that was not curated ships only once its profile is
+# confirmed live. SOCIAL_ENRICH_V4=0 switches all of it off without a deploy.
+SOCIAL_ENRICH_V4 = os.getenv("SOCIAL_ENRICH_V4", "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+THREADS_FROM_INSTAGRAM = os.getenv("THREADS_FROM_INSTAGRAM", "1").strip().lower() \
+    not in ("0", "false", "no", "off")
+THREADS_URL = "https://www.threads.com/@%s"
+
+_THREADS_RE = re.compile(r"threads\.(?:net|com)/@?([A-Za-z0-9_.]{1,30})", re.I)
+
+
+def _threads_value(v):
+    """Threads username, the same bare form as instagram_user / tiktok_user."""
+    s = str(v or "").strip()
+    m = _THREADS_RE.search(s)
+    if m:
+        s = m.group(1)
+    return s.strip("/").lstrip("@").split("?")[0].lower()
+
+
+def _probe_threads(h):
+    """(exists, display_name). Threads serves the public profile's og:title
+    ('Name (@user) - Threads') to logged-out visitors."""
+    h = _threads_value(h)
+    if not h:
+        return False, ""
+    status, text = _fetch(THREADS_URL % h)
+    if status in (404, 410):
+        return False, ""
+    if status != 200 or not text:
+        return None, ""
+    m = re.search(r'property="og:title"\s+content="([^"]*)"', text) \
+        or re.search(r"<title>([^<]*)</title>", text)
+    t = (SP.page_text(m.group(1)) if SP else m.group(1)) if m else ""
+    if ("(@%s)" % h).lower() in t.lower():
+        return True, t.split("(@")[0].strip()
+    if re.search(r"Sorry, this page isn.t available|profile isn.t available", text, re.I):
+        return False, ""
+    return None, ""
+
+
+def _yt_path(v):
+    """'@name' | 'channel/UC...' | 'c/name' | 'user/name' from any YouTube value."""
+    s = str(v or "").strip()
+    s = re.sub(r"^https?://", "", s, flags=re.I)
+    s = re.sub(r"^(?:www\.|m\.)?youtube\.com/", "", s, flags=re.I)
+    s = s.split("?")[0].split("#")[0].strip("/")
+    if not s:
+        return ""
+    if re.match(r"^(channel|c|user)/", s, re.I):
+        return "/".join(s.split("/")[:2])
+    if re.match(r"^UC[A-Za-z0-9_\-]{22}$", s):
+        return "channel/" + s
+    return "@" + s.split("/")[0].lstrip("@")
+
+
+def _yt_url(v, scheme="https"):
+    p = _yt_path(v)
+    return ("%s://www.youtube.com/%s" % (scheme, p)) if p else ""
+
+
+def _probe_youtube(h):
+    """(exists, channel_name) for a YouTube channel path, keyless."""
+    p = _yt_path(h)
+    if not p:
+        return False, ""
+    status, text = _fetch("https://www.youtube.com/" + p)
+    if status in (404, 410):
+        return False, ""
+    if status != 200 or not text:
+        return None, ""
+    if not re.search(r'"(?:channelId|externalId)"\s*:\s*"UC', text):
+        return None, ""
+    m = re.search(r'property="og:title"\s+content="([^"]*)"', text)
+    return True, ((SP.page_text(m.group(1)) if SP else m.group(1)) if m else "")
+
+
+def _yt_lines(meta, key):
+    return [u.strip() for u in str(meta.get(key) or "").splitlines() if u.strip()]
+
+
+def _add_youtube(meta, url, key, single=False):
+    """Append a channel to the row's YouTube cell unless already there.
+    single=True (talent): only fill an empty cell."""
+    if not url:
+        return False
+    have = _yt_lines(meta, key)
+    if single and have:
+        return False
+    norm = {_yt_path(u).lower() for u in have}
+    if _yt_path(url).lower() in norm:
+        return False
+    meta[key] = "\n".join(have + [url])
+    return True
+
+
+def wikidata_qid_by_external_id(prop, value):
+    """QID of the Wikidata item whose `prop` equals `value` exactly (P345 =
+    IMDb tt/nm id), or None. Exact-id matching cannot pick a same-named
+    remake, band or namesake the way a title text search can."""
+    v = str(value or "").strip()
+    if not v:
+        return None
+    data = _get_json(WIKIDATA_API, {"action": "query", "list": "search",
+                                    "srsearch": "haswbstatement:%s=%s" % (prop, v),
+                                    "srlimit": 2, "srnamespace": 0, "format": "json"})
+    hits = [str(h.get("title", "")) for h in
+            (((data or {}).get("query", {}) or {}).get("search", []) or [])]
+    hits = [h for h in hits if h.startswith("Q")]
+    # two items claiming the same id is a Wikidata conflict: trust neither
+    return hits[0] if len(hits) == 1 else None
+
+
+def entity_socials(entity, scheme="https"):
+    """Social / reference fields straight off a Wikidata entity."""
+    if not entity:
+        return {}
+    claims = entity.get("claims", {}) or {}
+    raw = {}
+    for prop, k in PROPERTY_MAP.items():
+        v = _claim_values(claims, prop)
+        if v:
+            raw[k] = v[0]
+    out = {}
+    if raw.get("twitter"):
+        out["twitter_handle"] = str(raw["twitter"]).lstrip("@")
+    if raw.get("instagram"):
+        out["instagram_user"] = str(raw["instagram"]).lower().lstrip("@")
+    if raw.get("facebook"):
+        out["facebook_page"] = "%s://www.facebook.com/%s" % (scheme, str(raw["facebook"]).strip("/"))
+    if raw.get("tiktok"):
+        out["tiktok_user"] = str(raw["tiktok"]).lstrip("@")
+    if raw.get("threads"):
+        out["threads_page"] = _threads_value(raw["threads"])
+    if raw.get("youtube_handle"):
+        out["_youtube"] = _yt_url("@" + str(raw["youtube_handle"]).lstrip("@"), scheme)
+    elif raw.get("youtube_id"):
+        out["_youtube"] = _yt_url("channel/" + str(raw["youtube_id"]), scheme)
+    enwiki = (entity.get("sitelinks", {}) or {}).get("enwiki")
+    if enwiki and enwiki.get("title"):
+        out["wikipedia_page"] = "%s://en.wikipedia.org/wiki/%s" % (
+            scheme, enwiki["title"].replace(" ", "_"))
+    homes = _claim_values(claims, "P856")
+    if homes:
+        out["_homepages"] = [h for h in homes if str(h).startswith("http")][:2]
+    return out
+
+
+def tmdb_person_socials(nm):
+    """Socials TMDB curates for a PERSON, keyed by the verified IMDb nm id."""
+    if not (TMDB_API_KEY and nm):
+        return {}
+    data = _get_json(TMDB + "/find/" + nm, {"api_key": TMDB_API_KEY,
+                                            "external_source": "imdb_id"})
+    res = (data or {}).get("person_results") or []
+    if len(res) != 1:
+        return {}
+    ext = _get_json(TMDB + "/person/%s/external_ids" % res[0].get("id"),
+                    {"api_key": TMDB_API_KEY}) or {}
+    out = {}
+    if ext.get("instagram_id"):
+        out["instagram_user"] = str(ext["instagram_id"]).lower().lstrip("@")
+    if ext.get("twitter_id"):
+        out["twitter_handle"] = str(ext["twitter_id"]).lstrip("@")
+    if ext.get("facebook_id"):
+        out["facebook_page"] = "https://www.facebook.com/" + str(ext["facebook_id"]).strip("/")
+    if ext.get("tiktok_id"):
+        out["tiktok_user"] = str(ext["tiktok_id"]).lstrip("@")
+    if ext.get("youtube_id"):
+        out["_youtube"] = str(ext["youtube_id"])
+    if ext.get("wikidata_id"):
+        out["_wikidata_id"] = str(ext["wikidata_id"])
+    return out
+
+
+def person_handle_matches(handle, name):
+    """True when a handle plausibly belongs to the person: it contains their
+    full name ('tomholland2013'), or their surname together with the start of
+    their first name ('zendaya' for the single-name 'Zendaya'; 'jlo' is not
+    accepted -- a nickname needs a curated source)."""
+    h = _norm(str(handle or "").lstrip("@"))
+    words = [_norm(w) for w in re.findall(r"[A-Za-z0-9']+", str(name or "")) if _norm(w)]
+    if not (h and words):
+        return False
+    full = "".join(words)
+    if len(full) >= 4 and full in h:
+        return True
+    if len(words) >= 2:
+        first, last = words[0], words[-1]
+        if len(last) >= 4 and last in h and first[:3] in h:
+            return True
+    return False
+
+
+def _handle_fits(handle, name, kind, year=None):
+    if kind == "talent":
+        return person_handle_matches(handle, name)
+    return bool(SP and SP.handle_matches_title(str(handle or "").lstrip("@"), name, year))
+
+
+def _display_fits(display, name, kind):
+    if not display:
+        return False
+    if kind == "talent":
+        d = _norm(display)
+        words = [_norm(w) for w in re.findall(r"[A-Za-z0-9']+", str(name or "")) if _norm(w)]
+        return bool(words) and ("".join(words) in d or (len(words) >= 2 and words[-1] in d
+                                                        and len(words[-1]) >= 4))
+    return _name_fits(display, name)
+
+
+def _fill_threads(meta, notes, name=None, kind="title"):
+    """threads_page from the Instagram username (Threads profiles share it),
+    kept only when the Threads profile is confirmed to exist."""
+    if meta.get("threads_page") or not (THREADS_FROM_INSTAGRAM and VALIDATE_URLS):
+        return
+    ig = str(meta.get("instagram_user") or "").strip().lstrip("@")
+    ig = re.sub(r"^https?://(?:www\.)?instagram\.com/", "", ig, flags=re.I).strip("/")
+    if not ig:
+        return
+    # the Threads profile IS the Instagram account (same owner, same username),
+    # so once the Instagram handle is the title's, existence is the only check
+    exists, _display = probe_handle("threads", ig)
+    if exists is True:
+        meta["threads_page"] = ig.lower()
+        meta.setdefault("_social_src", {})["threads"] = "instagram"
+    elif exists is None:
+        _note(notes, "Social handles: Threads @%s is likely (Threads uses the Instagram "
+                     "username) but its profile could not be opened -- verify and add "
+                     "it if it exists." % ig.lower())
+
+
+def _discover_extras(meta, name, notes, kind="title", year=None, entity=None,
+                     yt_key="youtube_own_channel", scheme="https", homepages=()):
+    """Gap-fill threads_page, the own YouTube channel and -- for talent and
+    games -- the handles their official website lists, then confirm the same
+    handle on platforms still missing. Never overwrites a value."""
+    if not name:
+        return meta
+    src = meta.setdefault("_social_src", {})
+    extra = meta.get("_social_extra") or {}
+    if not isinstance(extra, dict):
+        extra = {}
+
+    # official website(s): talent / games (titles already read theirs)
+    homes = list(homepages or [])
+    if entity is not None:
+        homes += [h for h in (entity_socials(entity).get("_homepages") or []) if h not in homes]
+    if kind in ("talent", "game") and SP and VALIDATE_URLS and SOCIAL_DISCOVERY:
+        for home in homes[:2]:
+            info = home_info(home) or {}
+            for plat, handles in (info.get("links") or {}).items():
+                for h in handles:
+                    if _handle_fits(h, name, kind, year):
+                        extra.setdefault(plat, [])
+                        if (h, "official site") not in extra[plat]:
+                            extra[plat].append((h, "official site"))
+                        break
+        for plat, field in _SOCIAL_FIELD.items():
+            if not meta.get(field) and extra.get(plat):
+                h, source = extra[plat][0]
+                meta[field] = (_social_value(plat, h) if plat != "facebook" else
+                               "%s://www.facebook.com/%s" % (scheme, h.strip("/")))
+                if plat == "instagram":
+                    meta[field] = meta[field].lower()
+                src[plat] = source
+
+    # Threads listed by a source
+    if not meta.get("threads_page") and extra.get("threads"):
+        meta["threads_page"] = _threads_value(extra["threads"][0][0])
+        src["threads"] = extra["threads"][0][1]
+
+    # own YouTube channel(s): listed by a source / TMDB -> confirmed live first
+    yt_cands = [h for h, _s in (extra.get("youtube") or [])]
+    if meta.get("_tmdb_youtube"):
+        yt_cands.append(meta["_tmdb_youtube"])
+    single = kind == "talent"
+    if yt_cands and VALIDATE_URLS and not (single and _yt_lines(meta, yt_key)):
+        for cand in yt_cands[:3]:
+            exists, display = probe_handle("youtube", _yt_path(cand))
+            if exists is True and (not display or _display_fits(display, name, kind)
+                                   or _handle_fits(_yt_path(cand), name, kind, year)):
+                if _add_youtube(meta, _yt_url(cand, scheme), yt_key, single=single):
+                    _note(notes, "YouTube: added the channel %s listed by the title's own "
+                                 "sources -- verify it is official." % _yt_url(cand, scheme)
+                          if kind != "talent" else
+                          "YouTube: %s comes from TMDB / the official site -- verify."
+                          % _yt_url(cand, scheme))
+                if single:
+                    break
+
+    # talent / games: a handle confirmed on one platform, probed on the others
+    if kind in ("talent", "game") and SOCIAL_GUESSING and VALIDATE_URLS:
+        known = []
+        for plat in ("instagram", "twitter", "tiktok"):
+            v = str(meta.get(_SOCIAL_FIELD[plat]) or "").strip().lstrip("@")
+            if v and _handle_fits(v, name, kind, year) and v.lower() not in [k.lower() for k in known]:
+                known.append(v)
+        missing = [p for p in ("instagram", "twitter", "tiktok") if not meta.get(_SOCIAL_FIELD[p])]
+        known = known[:MAX_SOCIAL_PROBES or 0]
+        if known and missing:
+            res = _parallel_calls(
+                {(p, h): (probe_handle, (p, h), {}) for p in missing for h in known},
+                defaults={(p, h): (None, "") for p in missing for h in known})
+            for p in missing:
+                for h in known:
+                    exists, display = res.get((p, h)) or (None, "")
+                    if exists is True and _display_fits(display, name, kind):
+                        meta[_SOCIAL_FIELD[p]] = h.lower() if p == "instagram" else h
+                        src[p] = "guess"
+                        _note(notes, "Social handles: %s %r was not listed by any source; "
+                                     "the same handle is used on another platform and the "
+                                     "profile is live -- verify." % (_SOCIAL_LABEL[p], h))
+                        break
+
+    _fill_threads(meta, notes, name=name, kind=kind)
+    return meta
+
+
 _PRIVATE_KEYS = ("_trailer_keys", "_homepage", "_homepage_imdb", "_us_release_types",
-                 "_imdb_socials", "_network_source", "_social_src")
+                 "_imdb_socials", "_network_source", "_social_src",
+                 "_social_extra", "_tmdb_youtube")
 
 
 def _drop_private(meta):
@@ -3818,8 +4271,14 @@ def _enrich_by_tt(tt, is_movie, title_hint, wikidata_id=None, want_year=None):
         "tmdb": (tmdb_find_by_imdb, (tt,), {}),
         "imdb": (imdb_scrape, (tt,), {}),
         "yt": (youtube_channel, (title_hint,), {}) if YOUTUBE_OWN_CHANNEL_ALWAYS else None,
+        # Dec 2026: the Wikidata item that carries THIS tt (exact, no text
+        # search). Used when the Wikipedia lookup found no item and the caller
+        # passed none -- the title-search fallback is what picks same-named
+        # items for remakes / sequels.
+        "wdq": (wikidata_qid_by_external_id, ("P345", tt), {})
+        if SOCIAL_ENRICH_V4 and not wikidata_id else None,
     }, defaults={"bom": {}, "wiki": (None, None, None, True), "omdb": {},
-                 "tmdb": ({}, None), "imdb": {}, "yt": {}})
+                 "tmdb": ({}, None), "imdb": {}, "yt": {}, "wdq": None})
 
     # 0) upcoming-release-movies service (BOM calendar): distributor, genres,
     #    release date + Wide/Limited scale -- authoritative when present
@@ -3843,7 +4302,8 @@ def _enrich_by_tt(tt, is_movie, title_hint, wikidata_id=None, want_year=None):
             meta["network"] = dist
 
     # 3) Wikidata item -> RT / metacritic / socials / own-YouTube / distributor
-    _fill(meta, wikidata_meta(title_hint, qid=(wqid or wikidata_id), is_movie=is_movie,
+    _fill(meta, wikidata_meta(title_hint, qid=(wqid or wikidata_id or pre.get("wdq")),
+                              is_movie=is_movie,
                               tt=tt, verify=True, year=want_year))
 
     # 4) OMDb by exact id -> genre / release fallback (reliable API)
@@ -3857,7 +4317,7 @@ def _enrich_by_tt(tt, is_movie, title_hint, wikidata_id=None, want_year=None):
         meta["released_on"] = us_rel  # US theatrical beats festival/first dates
     prod_co = tmeta.pop("production_company", None)
     _fill(meta, tmeta)
-    if not (wqid or wikidata_id) and wid:
+    if not (wqid or wikidata_id or pre.get("wdq")) and wid:
         _fill(meta, wikidata_meta(title_hint, qid=wid, is_movie=is_movie, tt=tt,
                                   verify=True, year=want_year))
 

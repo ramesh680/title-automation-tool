@@ -256,6 +256,12 @@ _SOCIAL_PATTERNS = {
     "twitter": re.compile(r"(?<![A-Za-z0-9-])(?:www\.|m\.|mobile\.)?(?:twitter|x)\.com/@?([A-Za-z0-9_]{1,15})(?![A-Za-z0-9_.])", re.I),
     "tiktok": re.compile(r"(?<![A-Za-z0-9-])(?:www\.|m\.|mobile\.)?tiktok\.com/@([A-Za-z0-9_.]{2,24})", re.I),
     "threads": re.compile(r"(?<![A-Za-z0-9-])(?:www\.|m\.|mobile\.)?threads\.(?:net|com)/@([A-Za-z0-9_.]{1,30})", re.I),
+    # Dec 2026: the title's / person's own YouTube channel, as '@handle' or
+    # 'channel/UC...' (the two forms YouTube resolves). Legacy /c/ and /user/
+    # paths are kept with their prefix so they stay openable.
+    "youtube": re.compile(r"(?<![A-Za-z0-9-])(?:www\.|m\.)?youtube\.com/"
+                          r"(@[A-Za-z0-9_.\-]{3,30}|channel/UC[A-Za-z0-9_\-]{22}"
+                          r"|(?:c|user)/[A-Za-z0-9_.\-]{2,60})", re.I),
 }
 _RESERVED = {
     "instagram": {"p", "reel", "reels", "explore", "stories", "accounts", "tv",
@@ -270,6 +276,7 @@ _RESERVED = {
                 "compose", "widgets", "status"},
     "tiktok": set(),
     "threads": set(),
+    "youtube": set(),
 }
 
 
