@@ -298,3 +298,58 @@ class YouTubePaths(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GameExactIdFirst(Base):
+    """Live cases (Dec 2026): Elden Ring's item was the 8th search hit and
+    Hollow Knight 2017's item has no English label -- both were missed."""
+    def test_imdb_tt_item_wins_over_name_search(self):
+        game = _ent("", p31=("Q7889",), enwiki="Hollow Knight",
+                    P577={"time": "+2017-02-24T00:00:00Z"}, P2002="TeamCherryGames")
+        game["labels"] = {}
+        with mock.patch.object(mf, "imdb_suggest_game",
+                               return_value=({"id": "tt7791150", "y": 2017}, True)), \
+                mock.patch.object(mf, "wikidata_qid_by_external_id", return_value="Q29300592"), \
+                mock.patch.object(mf, "_entity", return_value=game), \
+                mock.patch.object(mf, "_search_candidates") as search, \
+                mock.patch.object(mf, "_labels", return_value={}), \
+                mock.patch.object(mf, "_resolve_metacritic_game", return_value=""), \
+                mock.patch.object(mf, "youtube_channel", return_value={}), \
+                mock.patch.object(mf, "_discover_extras", side_effect=lambda m, *a, **k: m), \
+                mock.patch.object(mf, "verify_socials", side_effect=lambda m, *a, **k: m):
+            mf._CACHE.clear()
+            meta = mf.fetch_game("Hollow Knight", year_hint="2017")
+        search.assert_not_called()
+        self.assertEqual(meta["wikipedia_page"], "https://en.wikipedia.org/wiki/Hollow_Knight")
+        self.assertEqual(meta["twitter_handle"], "TeamCherryGames")
+
+    def test_wrong_year_imdb_item_not_forced(self):
+        with mock.patch.object(mf, "imdb_suggest_game",
+                               return_value=({"id": "tt1", "y": 1993}, False)), \
+                mock.patch.object(mf, "wikidata_qid_by_external_id", return_value=None), \
+                mock.patch.object(mf, "_search_candidates", return_value=[]) as search, \
+                mock.patch.object(mf, "_resolve_metacritic_game", return_value=""), \
+                mock.patch.object(mf, "youtube_channel", return_value={}), \
+                mock.patch.object(mf, "wiki_lookup_game", return_value=(None, None, None, True)), \
+                mock.patch.object(mf, "_discover_extras", side_effect=lambda m, *a, **k: m), \
+                mock.patch.object(mf, "verify_socials", side_effect=lambda m, *a, **k: m):
+            mf._CACHE.clear()
+            mf.fetch_game("Doom", year_hint="2016")
+        search.assert_called()   # the wrong-year IMDb hit did not short-circuit the search
+
+
+class ThreadsCrawlerUA(Base):
+    def test_crawler_ua_tried_before_browser(self):
+        live = '<meta property="og:title" content="Zendaya (&#064;zendaya) &#x2022; Threads" />'
+        seen = []
+
+        def fetch(url, params=None, headers=None):
+            seen.append(headers)
+            return (200, live) if headers is mf._FB_CRAWLER_HEADERS else (200, "<title>Threads &#x2022; Log in</title>")
+        with mock.patch.object(mf, "_fetch", side_effect=fetch):
+            self.assertEqual(mf._probe_threads("zendaya"), (True, "Zendaya"))
+        self.assertIs(seen[0], mf._FB_CRAWLER_HEADERS)
+
+    def test_login_shell_both_ways_is_unknown(self):
+        with mock.patch.object(mf, "_fetch", return_value=(200, "<title>Threads &#x2022; Log in</title>")):
+            self.assertIsNone(mf._probe_threads("someone")[0])

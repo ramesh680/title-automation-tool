@@ -2818,6 +2818,18 @@ def fetch_game(name, qid=None, year_hint=""):
     entity = None
     try:
         entity = _entity(qid) if qid else None
+        # Dec 2026: the game's EXACT IMDb id first. IMDb's suggestion API
+        # matches the name and release year; the Wikidata item carrying that
+        # tt is then the right game even when a name search buries it (Elden
+        # Ring is the 8th hit, behind its sequel and bundles) or the item has
+        # no English label (Hollow Knight 2017, which lost to a 2026 DLC).
+        if entity is None and SOCIAL_ENRICH_V4:
+            item, iyear_ok = imdb_suggest_game(clean, year=want_year)
+            if item and iyear_ok:
+                q345 = wikidata_qid_by_external_id("P345", item["id"])
+                e345 = _entity(q345) if q345 else None
+                if e345 and _ent_is_gamey(e345) and _year_fits(e345, want_year) is not False:
+                    entity = e345
         if entity is None:
             # rank the search hits instead of taking the first game-shaped one:
             # name match first, then the release year, then an explicit P31 game
@@ -2969,7 +2981,8 @@ def fetch_game(name, qid=None, year_hint=""):
                 m = re.search(r"tt\d+", str(meta["imdb_id"]))
                 qid2 = wikidata_qid_by_external_id("P345", m.group(0)) if m else None
                 ent2 = _entity(qid2) if qid2 else None
-                if ent2 and _ent_is_gamey(ent2) and _game_name_match(ent2, clean):
+                # the tt was already matched by name + year on IMDb
+                if ent2 and _ent_is_gamey(ent2) and _year_fits(ent2, want_year) is not False:
                     entity = ent2
                     es = entity_socials(ent2)
                     if es.get("_youtube") and not meta.get("youtube_own_channel"):
@@ -3935,18 +3948,23 @@ def _probe_threads(h):
     h = _threads_value(h)
     if not h:
         return False, ""
-    status, text = _fetch(THREADS_URL % h)
-    if status in (404, 410):
-        return False, ""
-    if status != 200 or not text:
-        return None, ""
-    m = re.search(r'property="og:title"\s+content="([^"]*)"', text) \
-        or re.search(r"<title>([^<]*)</title>", text)
-    t = (SP.page_text(m.group(1)) if SP else m.group(1)) if m else ""
-    if ("(@%s)" % h).lower() in t.lower():
-        return True, t.split("(@")[0].strip()
-    if re.search(r"Sorry, this page isn.t available|profile isn.t available", text, re.I):
-        return False, ""
+    # A datacenter IP gets the login shell for EVERY profile with a browser
+    # UA (seen live on Render, Dec 2026); Meta's own link-preview crawler UA
+    # is served the public profile's og: tags -- the same trick the Facebook
+    # probe uses. The browser UA is the fallback.
+    for headers in (_FB_CRAWLER_HEADERS, None):
+        status, text = _fetch(THREADS_URL % h, headers=headers)
+        if status in (404, 410):
+            return False, ""
+        if status != 200 or not text:
+            continue
+        m = re.search(r'property="og:title"\s+content="([^"]*)"', text) \
+            or re.search(r"<title>([^<]*)</title>", text)
+        t = (SP.page_text(m.group(1)) if SP else m.group(1)) if m else ""
+        if ("(@%s)" % h).lower() in t.lower():
+            return True, t.split("(@")[0].strip()
+        if re.search(r"Sorry, this page isn.t available|profile isn.t available", text, re.I):
+            return False, ""
     return None, ""
 
 
